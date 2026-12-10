@@ -1,0 +1,67 @@
+name: Build release archive
+
+# Builds a .tar.gz for the Arduino Boards Manager and attaches it to the release.
+# - Runs automatically when a release is published.
+# - Can be run by hand (Actions tab -> Run workflow) for an existing tag, e.g. 1.0.1.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build the archive for"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build archive
+        run: |
+          set -euo pipefail
+          NAME="wch_openocd_macos-${TAG}-macos.tar.gz"
+          # Archive the tag's tree (not the commit) so git leaves out the
+          # pax_global_header record. Symlinks are stored as symlinks.
+          git archive --format=tar --prefix=wch_openocd_macos/ "${TAG}^{tree}" \
+            | gzip -9n > "$NAME"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Check symlinks are present
+        run: |
+          set -euo pipefail
+          tar -tzvf "$NAME" | grep '^l' || echo "No symlinks in archive."
+          # Fail if any tracked symlink came out as a regular file.
+          expected=$(git ls-tree -r "${TAG}" | awk '$1=="120000"' | wc -l)
+          actual=$(tar -tzvf "$NAME" | grep -c '^l' || true)
+          echo "Symlinks tracked: $expected, in archive: $actual"
+          [ "$expected" -eq "$actual" ]
+
+      - name: Upload to release
+        run: gh release upload "$TAG" "$NAME" --clobber
+
+      - name: Values for package_index.json
+        run: |
+          set -euo pipefail
+          SHA=$(sha256sum "$NAME" | cut -d' ' -f1)
+          SIZE=$(stat -c %s "$NAME")
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${NAME}"
+          {
+            echo "### package_index.json values"
+            echo '```json'
+            echo "\"archiveFileName\": \"${NAME}\","
+            echo "\"url\": \"${URL}\","
+            echo "\"checksum\": \"SHA-256:${SHA}\","
+            echo "\"size\": \"${SIZE}\""
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
